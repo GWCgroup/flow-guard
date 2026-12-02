@@ -20,6 +20,10 @@ on:
         description: Logins separados por coma cuyos PRs pasan sin aprobación (nunca la cuenta de los agentes)
         type: string
         default: ''
+      main_approvers:
+        description: Logins por coma que pueden aprobar PRs hacia producción, además de trusted_authors ('*' = cualquiera)
+        type: string
+        default: MZS-GWCG
 
 jobs:
   evaluar:
@@ -33,6 +37,7 @@ jobs:
           FG_PRODUCTION_BRANCHES: ${{ inputs.production_branches }}
           FG_STAGING_PATTERN: ${{ inputs.staging_pattern }}
           FG_TRUSTED_AUTHORS: ${{ inputs.trusted_authors }}
+          FG_MAIN_APPROVERS: ${{ inputs.main_approvers }}
         run: |
           python3 - <<'PY'
           """flow-guard: check obligatorio en los repos de clientes que decide si un PR se puede integrar.
@@ -41,16 +46,18 @@ jobs:
             0. Autor de confianza del repo (`trusted_authors`, p. ej. el desarrollador interno del cliente) → pasa hacia
                producción y staging sin review, salvo que alguien tenga CHANGES_REQUESTED vigente o el PR toque `.github/`.
                Nunca aplica a la cuenta del agente, a bots ni a ramas `pr-*`/`req-*` (siguen las reglas de abajo).
-            1. Base = rama de producción (por defecto la rama principal del repo) → review humano.
+            1. Base = rama de producción (por defecto la rama principal del repo) → review de un aprobador de producción:
+               `main_approvers` (por defecto MZS-GWCG) o un autor de confianza. Si el PR toca `.github/`, solo
+               `main_approvers`. Aplica a todo PR, también a los de los agentes y a los de cualquier persona.
             2. Base fuera del patrón de staging (si se configuró) → no aplica, pasa.
             3. Rama `pr-*` ([DEV] BOY) → review humano.
             4. Rama `req-*` ([DEV] TOMMY) → etiqueta `agent:tommy` + status `tommy/pruebas` en verde sobre el último
                commit puesto por la cuenta del agente; PR abierto por esa cuenta, desde el mismo repo y sin tocar `.github/`.
             5. Cualquier otra rama hacia staging → falla.
 
-          Review humano = la última revisión de alguien con acceso al repo (OWNER/MEMBER/COLLABORATOR), que no es la
+          Review humano (staging) = la última revisión de alguien con acceso al repo (OWNER/MEMBER/COLLABORATOR), que no es la
           cuenta del agente, ni un bot ni el autor del PR, es APPROVED sobre el último commit; y nadie tiene
-          CHANGES_REQUESTED vigente.
+          CHANGES_REQUESTED vigente. En producción, además, el que aprueba tiene que estar en la lista de aprobadores.
 
           Solo usa la biblioteca estándar: el workflow lo copia completo dentro del YAML (ver build.py). No ejecuta
           código del PR; solo lee el PR por la API con el GITHUB_TOKEN del workflow.
@@ -77,6 +84,7 @@ jobs:
               tommy_label: str = "agent:tommy"
               tommy_status: str = "tommy/pruebas"
               trusted_authors: tuple[str, ...] = ()  # logins que no necesitan review (desarrolladores del cliente)
+              main_approvers: tuple[str, ...] = ("MZS-GWCG",)  # quién puede aprobar hacia producción ("*" = cualquiera)
 
 
           @dataclass
@@ -123,19 +131,23 @@ jobs:
               return sorted(r["_login"] for r in latest.values() if r.get("state") == "CHANGES_REQUESTED")
 
 
-          def human_approval(pr: PullRequest, cfg: Config) -> tuple[bool, str]:
-              """(aprobado, explicación)."""
+          def human_approval(pr: PullRequest, cfg: Config,
+                             allowed: tuple[str, ...] | None = None) -> tuple[bool, str]:
+              """(aprobado, explicación). `allowed` = logins que pueden aprobar (None = cualquier persona del equipo)."""
               latest = _latest_reviews(pr)
               blocking = _changes_requested(latest)
               if blocking:
                   return False, f"{', '.join(blocking)} pidió cambios."
-              approvers, stale = [], []
+              approvers, stale, not_allowed = [], [], []
               for r in latest.values():
                   login = r["_login"]
                   if r.get("state") != "APPROVED":
                       continue
                   if (_same(login, cfg.agent_login) or _same(login, pr.author) or login.endswith("[bot]")
                           or r.get("author_association") not in HUMAN_ASSOCIATIONS):
+                      continue
+                  if allowed is not None and not any(_same(login, a) for a in allowed):
+                      not_allowed.append(login)
                       continue
                   if r.get("commit_id") != pr.head_sha:
                       stale.append(login)
@@ -146,7 +158,26 @@ jobs:
               if stale:
                   return False, (f"La aprobación de {', '.join(sorted(stale))} es de un commit anterior; "
                                  "hay que aprobar de nuevo el último commit.")
+              if allowed is not None:
+                  who = ", ".join(allowed)
+                  extra = (f" La de {', '.join(sorted(not_allowed))} no cuenta: no es aprobador de esta rama."
+                           if not_allowed else "")
+                  return False, f"Falta la aprobación de uno de: {who}.{extra}"
               return False, "Falta la aprobación de una persona del equipo (Review → Approve)."
+
+
+          def production_approvers(pr: PullRequest, cfg: Config) -> tuple[str, ...] | None:
+              """Quién puede aprobar hacia producción: main_approvers + autores de confianza (solo main_approvers si el PR
+              toca `.github/`). None = cualquier persona del equipo (main_approvers = "*")."""
+              if "*" in cfg.main_approvers:
+                  return None
+              touches_github = any(f.startswith(".github/") for f in pr.files)
+              extra = () if touches_github else cfg.trusted_authors
+              out: list[str] = []
+              for login in (*cfg.main_approvers, *extra):
+                  if login and not _same(login, cfg.agent_login) and not any(_same(login, o) for o in out):
+                      out.append(login)
+              return tuple(out)
 
 
           def is_trusted(pr: PullRequest, cfg: Config) -> bool:
@@ -197,13 +228,14 @@ jobs:
                   if blocking:
                       return Verdict(False, "autor de confianza", f"{', '.join(blocking)} pidió cambios.")
                   if touched:
-                      ok, why = human_approval(pr, cfg)
+                      allowed = production_approvers(pr, cfg) if pr.base_ref in production else None
+                      ok, why = human_approval(pr, cfg, allowed)
                       return Verdict(ok, "autor de confianza",
                                      f"Toca `.github/` ({', '.join(touched[:3])}): lo revisa una persona. {why}")
                   return Verdict(True, "autor de confianza",
                                  f"{pr.author} es autor de confianza de este repo; pasa sin aprobación.")
               if pr.base_ref in production:
-                  ok, why = human_approval(pr, cfg)
+                  ok, why = human_approval(pr, cfg, production_approvers(pr, cfg))
                   return Verdict(ok, "producción", f"Hacia `{pr.base_ref}` siempre revisa una persona. {why}")
               if cfg.staging_pattern and not re.fullmatch(cfg.staging_pattern, pr.base_ref):
                   return Verdict(True, "no aplica", f"`{pr.base_ref}` no es una rama de staging protegida.")
@@ -248,7 +280,8 @@ jobs:
               return Config(agent_login=env.get("FG_AGENT_LOGIN") or Config.agent_login,
                             production_branches=_list("FG_PRODUCTION_BRANCHES"),
                             staging_pattern=env.get("FG_STAGING_PATTERN", "").strip(),
-                            trusted_authors=_list("FG_TRUSTED_AUTHORS"))
+                            trusted_authors=_list("FG_TRUSTED_AUTHORS"),
+                            main_approvers=_list("FG_MAIN_APPROVERS") or Config.main_approvers)
 
 
           def load_pr(api: str, repo: str, number: int, token: str) -> PullRequest:
