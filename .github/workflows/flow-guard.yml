@@ -16,6 +16,10 @@ on:
         description: Regex de las ramas de staging (vacío = toda rama que no sea producción)
         type: string
         default: ''
+      trusted_authors:
+        description: Logins separados por coma cuyos PRs pasan sin aprobación (nunca la cuenta de los agentes)
+        type: string
+        default: ''
 
 jobs:
   evaluar:
@@ -28,11 +32,15 @@ jobs:
           FG_AGENT_LOGIN: ${{ inputs.agent_login }}
           FG_PRODUCTION_BRANCHES: ${{ inputs.production_branches }}
           FG_STAGING_PATTERN: ${{ inputs.staging_pattern }}
+          FG_TRUSTED_AUTHORS: ${{ inputs.trusted_authors }}
         run: |
           python3 - <<'PY'
           """flow-guard: check obligatorio en los repos de clientes que decide si un PR se puede integrar.
 
           Reglas (la primera que aplique):
+            0. Autor de confianza del repo (`trusted_authors`, p. ej. el desarrollador interno del cliente) → pasa hacia
+               producción y staging sin review, salvo que alguien tenga CHANGES_REQUESTED vigente o el PR toque `.github/`.
+               Nunca aplica a la cuenta del agente, a bots ni a ramas `pr-*`/`req-*` (siguen las reglas de abajo).
             1. Base = rama de producción (por defecto la rama principal del repo) → review humano.
             2. Base fuera del patrón de staging (si se configuró) → no aplica, pasa.
             3. Rama `pr-*` ([DEV] BOY) → review humano.
@@ -68,6 +76,7 @@ jobs:
               tommy_prefix: str = "req-"
               tommy_label: str = "agent:tommy"
               tommy_status: str = "tommy/pruebas"
+              trusted_authors: tuple[str, ...] = ()  # logins que no necesitan review (desarrolladores del cliente)
 
 
           @dataclass
@@ -95,8 +104,8 @@ jobs:
               return (a or "").lower() == (b or "").lower()
 
 
-          def human_approval(pr: PullRequest, cfg: Config) -> tuple[bool, str]:
-              """(aprobado, explicación)."""
+          def _latest_reviews(pr: PullRequest) -> dict[str, dict]:
+              """La última revisión vigente (APPROVED / CHANGES_REQUESTED) de cada persona."""
               latest: dict[str, dict] = {}
               for r in pr.reviews:
                   login = (r.get("user") or {}).get("login") or ""
@@ -107,9 +116,19 @@ jobs:
                       latest.pop(login.lower(), None)
                       continue
                   latest[login.lower()] = {**r, "_login": login}
-              blocking = [r["_login"] for r in latest.values() if r.get("state") == "CHANGES_REQUESTED"]
+              return latest
+
+
+          def _changes_requested(latest: dict[str, dict]) -> list[str]:
+              return sorted(r["_login"] for r in latest.values() if r.get("state") == "CHANGES_REQUESTED")
+
+
+          def human_approval(pr: PullRequest, cfg: Config) -> tuple[bool, str]:
+              """(aprobado, explicación)."""
+              latest = _latest_reviews(pr)
+              blocking = _changes_requested(latest)
               if blocking:
-                  return False, f"{', '.join(sorted(blocking))} pidió cambios."
+                  return False, f"{', '.join(blocking)} pidió cambios."
               approvers, stale = [], []
               for r in latest.values():
                   login = r["_login"]
@@ -128,6 +147,15 @@ jobs:
                   return False, (f"La aprobación de {', '.join(sorted(stale))} es de un commit anterior; "
                                  "hay que aprobar de nuevo el último commit.")
               return False, "Falta la aprobación de una persona del equipo (Review → Approve)."
+
+
+          def is_trusted(pr: PullRequest, cfg: Config) -> bool:
+              """El autor está en trusted_authors y el PR no es de los agentes (cuenta, bot o rama pr-*/req-*)."""
+              if not any(_same(pr.author, t) for t in cfg.trusted_authors):
+                  return False
+              if _same(pr.author, cfg.agent_login) or pr.author.endswith("[bot]"):
+                  return False
+              return not pr.head_ref.startswith((cfg.boy_prefix, cfg.tommy_prefix))
 
 
           def _status_state(pr: PullRequest, context: str) -> dict | None:
@@ -162,6 +190,18 @@ jobs:
 
           def evaluate(pr: PullRequest, cfg: Config, default_branch: str) -> Verdict:
               production = cfg.production_branches or (default_branch,)
+              is_staging = not cfg.staging_pattern or re.fullmatch(cfg.staging_pattern, pr.base_ref)
+              if (pr.base_ref in production or is_staging) and is_trusted(pr, cfg):
+                  blocking = _changes_requested(_latest_reviews(pr))
+                  touched = [f for f in pr.files if f.startswith(".github/")]
+                  if blocking:
+                      return Verdict(False, "autor de confianza", f"{', '.join(blocking)} pidió cambios.")
+                  if touched:
+                      ok, why = human_approval(pr, cfg)
+                      return Verdict(ok, "autor de confianza",
+                                     f"Toca `.github/` ({', '.join(touched[:3])}): lo revisa una persona. {why}")
+                  return Verdict(True, "autor de confianza",
+                                 f"{pr.author} es autor de confianza de este repo; pasa sin aprobación.")
               if pr.base_ref in production:
                   ok, why = human_approval(pr, cfg)
                   return Verdict(ok, "producción", f"Hacia `{pr.base_ref}` siempre revisa una persona. {why}")
@@ -202,10 +242,13 @@ jobs:
 
 
           def config_from_env(env=os.environ) -> Config:
-              prod = tuple(b.strip() for b in env.get("FG_PRODUCTION_BRANCHES", "").split(",") if b.strip())
+              def _list(name: str) -> tuple[str, ...]:
+                  return tuple(x.strip() for x in env.get(name, "").split(",") if x.strip())
+
               return Config(agent_login=env.get("FG_AGENT_LOGIN") or Config.agent_login,
-                            production_branches=prod,
-                            staging_pattern=env.get("FG_STAGING_PATTERN", "").strip())
+                            production_branches=_list("FG_PRODUCTION_BRANCHES"),
+                            staging_pattern=env.get("FG_STAGING_PATTERN", "").strip(),
+                            trusted_authors=_list("FG_TRUSTED_AUTHORS"))
 
 
           def load_pr(api: str, repo: str, number: int, token: str) -> PullRequest:
