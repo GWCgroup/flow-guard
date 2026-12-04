@@ -273,6 +273,41 @@ jobs:
                   page += 1
 
 
+          def _post(url: str, token: str) -> None:
+              req = urllib.request.Request(url, method="POST", data=b"", headers={
+                  "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(req, timeout=30):
+                  pass
+
+
+          def runs_to_rerun(runs: list[dict], current_run_id: int, workflow_name: str, head_sha: str) -> list[int]:
+              """Runs anteriores de flow-guard sobre el mismo commit que quedaron en rojo (fallidos o cancelados).
+
+              GitHub guarda un check por evento (pull_request_target y cada pull_request_review) con el mismo nombre; si
+              uno viejo queda en rojo, bloquea el PR aunque el nuevo pase. Re-ejecutarlos los evalúa de nuevo con el
+              estado actual del PR (no los fuerza a verde).
+              """
+              return [r["id"] for r in runs
+                      if r.get("id") != current_run_id and r.get("name") == workflow_name
+                      and r.get("head_sha") == head_sha and r.get("status") == "completed"
+                      and r.get("conclusion") in ("failure", "cancelled")]
+
+
+          def rerun_stale_failures(api: str, repo: str, head_sha: str, token: str, env=os.environ) -> None:
+              """Si este run pasó, re-ejecuta los runs rojos anteriores del mismo commit. Necesita `actions: write`
+              en el workflow del repo; sin ese permiso solo avisa (el check de este run no cambia)."""
+              base = f"{api}/repos/{repo}/actions/runs"
+              try:
+                  runs = _get(f"{base}?head_sha={head_sha}&status=completed&per_page=100", token).get("workflow_runs", [])
+                  ids = runs_to_rerun(runs, int(env.get("GITHUB_RUN_ID", "0")), env.get("GITHUB_WORKFLOW", ""), head_sha)
+                  for run_id in ids:
+                      _post(f"{base}/{run_id}/rerun-failed-jobs", token)
+                      print(f"Re-ejecutando el run {run_id}, que había quedado en rojo con el estado anterior del PR.")
+              except Exception as exc:  # nunca cambia el resultado de este check
+                  print(f"Aviso: no se pudieron re-ejecutar los checks en rojo anteriores ({exc}). "
+                        "Agrega `actions: write` a permissions del workflow o dale Re-run a mano.")
+
+
           def config_from_env(env=os.environ) -> Config:
               def _list(name: str) -> tuple[str, ...]:
                   return tuple(x.strip() for x in env.get(name, "").split(",") if x.strip())
@@ -311,6 +346,9 @@ jobs:
               pr = load_pr(os.environ.get("GITHUB_API_URL", "https://api.github.com"), repo, number,
                            os.environ["GITHUB_TOKEN"])
               verdict = evaluate(pr, cfg, event["repository"]["default_branch"])
+              if verdict.ok:
+                  rerun_stale_failures(os.environ.get("GITHUB_API_URL", "https://api.github.com"), repo, pr.head_sha,
+                                       os.environ["GITHUB_TOKEN"])
               mark = "✅" if verdict.ok else "❌"
               text = f"{mark} flow-guard ({verdict.rule}): {verdict.reason}"
               print(text)
